@@ -271,7 +271,7 @@ def worker(root, tick=0.25):
                 state["worker"] = dict(started_at=time.time(), heartbeat=time.time(), pid=os.getpid())
                 Store.event(state, "worker_started")
             emit(store.root, "queue worker started")
-            idle_since = None
+            idle_since = idle_mono = None
             deadline_mono = time.monotonic() + max(0, state["deadline"] - time.time())
             try:
                 while True:
@@ -292,11 +292,13 @@ def worker(root, tick=0.25):
                             reason = "empty"
                         elif state["paused"]:
                             idle_since = idle_since if idle_since is not None else now
+                            idle_mono = idle_mono if idle_mono is not None else time.monotonic()
                             state["worker"]["idle_since"] = idle_since
-                            if now - idle_since >= state["idle_timeout"]:
+                            if (now - idle_since >= state["idle_timeout"] or
+                                    time.monotonic() - idle_mono >= state["idle_timeout"]):
                                 reason = "idle_timeout"
                         else:
-                            idle_since = None
+                            idle_since = idle_mono = None
                             state["worker"].pop("idle_since", None)
                             selected = pending[0]
                             selected.update(status="running", started_at=now)

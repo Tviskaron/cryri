@@ -334,3 +334,17 @@ def test_read_only_transaction_does_not_replace_state_inode(store):
     with store.transaction() as state:
         assert state['name'] == 'test'
     assert store.path.stat().st_ino == before
+
+
+def test_idle_timeout_survives_stalled_wall_clock(tmp_path, monkeypatch):
+    from cryri.queue import runtime
+    store = Store(tmp_path / 'idle-clock')
+    store.init('idle-clock', ttl=3, idle_timeout=1)
+    store.add('pending', py('print(1)'))
+    store.control('pause')
+    frozen = time.time()
+    monkeypatch.setattr(runtime.time, 'time', lambda: frozen)
+    started = time.monotonic()
+    assert runtime.worker(store.root, tick=.02) == 124
+    assert time.monotonic() - started < 2
+    assert store.read()['reason'] == 'idle_timeout'
