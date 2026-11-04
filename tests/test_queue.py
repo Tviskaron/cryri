@@ -315,3 +315,22 @@ def test_html_snapshot_escapes_task_labels(store):
     html = target.read_text()
     assert '<script>alert(1)</script>' not in html
     assert '&lt;script&gt;' in html
+
+
+def test_reader_holds_state_lock_during_read(store, monkeypatch):
+    import fcntl
+    original = store._read_unlocked
+    def checked_read():
+        with (store.root / 'state.lock').open('a') as competing:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(competing, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return original()
+    monkeypatch.setattr(store, '_read_unlocked', checked_read)
+    assert store.read()['name'] == 'test'
+
+
+def test_read_only_transaction_does_not_replace_state_inode(store):
+    before = store.path.stat().st_ino
+    with store.transaction() as state:
+        assert state['name'] == 'test'
+    assert store.path.stat().st_ino == before

@@ -76,6 +76,12 @@ class Store:
         self.path = self.root / "queue.json"
 
     def read(self):
+        # Some shared mounts stall reads of an inode replaced on another host.
+        # Readers therefore participate in the same lock as atomic writers.
+        with locked(self.root / "state.lock"):
+            return self._read_unlocked()
+
+    def _read_unlocked(self):
         value = json.loads(self.path.read_text())
         if value.get("schema") != 1:
             raise ValueError("Unsupported queue schema")
@@ -103,11 +109,13 @@ class Store:
     @contextmanager
     def transaction(self, revision=None):
         with locked(self.root / "state.lock"):
-            state = self.read()
+            state = self._read_unlocked()
+            before = copy.deepcopy(state)
             if revision is not None and revision != state["revision"]:
                 raise ValueError("Queue changed; inspect it and retry with the current revision")
             yield state
-            atomic_json(self.path, state)
+            if state != before:
+                atomic_json(self.path, state)
 
     @staticmethod
     def event(state, action, task=None):
@@ -271,7 +279,8 @@ def worker(root, tick=0.25):
                     reason = None
                     with store.transaction() as state:
                         now = time.time()
-                        state["worker"]["heartbeat"] = now
+                        if now - state["worker"]["heartbeat"] >= 1:
+                            state["worker"]["heartbeat"] = now
                         pending = [t for t in state["tasks"] if t["status"] == "queued"]
                         if now >= state["deadline"] or time.monotonic() >= deadline_mono:
                             reason = "deadline"
@@ -316,7 +325,8 @@ def worker(root, tick=0.25):
                             while True:
                                 with store.transaction() as state:
                                     now = time.time()
-                                    state["worker"]["heartbeat"] = now
+                                    if now - state["worker"]["heartbeat"] >= 1:
+                                        state["worker"]["heartbeat"] = now
                                     current = Store.task(state, task["id"])
                                     cancelled = current.get("cancel_requested") or state["stop_requested"] or stop_signal
                                     expired = now >= state["deadline"] or time.monotonic() >= min(until, deadline_mono)

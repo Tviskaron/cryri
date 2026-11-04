@@ -76,6 +76,8 @@ stdlib-only, and does not require Cryri or gateway credentials in the image.
 The submission host requires the normal Cryri gateway environment. Queue paths
 must exist at the **same absolute path** in the host and container. Storage must
 support cross-host `flock` and atomic rename; validate that on a new filesystem.
+Readers and writers use the same lock so a remote replacement cannot invalidate
+a state file while it is being read. Heartbeats write at most once per second.
 Do not use local disk, object-store mounts without locking, or overwrite JSON by
 hand. Commands and logs can contain task data; use the normal private run storage
 and avoid embedding secrets in command arguments.
