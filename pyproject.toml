@@ -30,6 +30,7 @@ Homepage = "https://github.com/Tviskaron/cryri"
 
 [project.scripts]
 cr = "cryri.main:main"
+cryri-queue = "cryri.queue.cli:main"
 
 [tool.setuptools.dynamic]
 version = { attr = "cryri.__version__" }

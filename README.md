@@ -158,3 +158,11 @@ COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
 ```
 
 Now you can manage your python dependencies right from the Jupyter server. You don't have to create/push new docker images after each dependency change. Just use `UV_CACHE_DIR="${PWD}/.cache/uv" uv add <some-package>` and that's all.
+
+## Optional live task queues
+
+Use `cryri-queue` (also `cr queue` or `python -m cryri.queue`) to add, edit,
+reorder, and cancel sequential tasks inside one cloud job. Failed tasks continue
+to the next task; an empty queue exits immediately. Queue jobs have a fixed
+maximum lifetime of seven days and at most two hours of paused idle time.
+Existing `cr submit` workflows are unchanged. See [queue usage and lifecycle](docs/queue.md).

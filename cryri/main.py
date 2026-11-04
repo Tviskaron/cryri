@@ -12,6 +12,7 @@ from rich.progress import Progress, BarColumn, TextColumn, TimeRemainingColumn
 from rich.prompt import Confirm
 
 from cryri import __version__
+from cryri.queue.cli import app as queue_app
 from cryri.api import ApiError
 from cryri.config import CryConfig, CloudConfig, UvConfig, DEFAULT_REGION
 from cryri.display import (
@@ -31,6 +32,9 @@ from cryri.job_manager import JobManager, JobNotFoundError, ClientLibMissingErro
 from cryri.utils import _extract_user_and_dir, _extract_user_home
 
 app = typer.Typer(no_args_is_help=True, rich_markup_mode="rich")
+
+# Optional namespace: no existing submission/configuration behavior changes.
+app.add_typer(queue_app, name="queue")
 
 
 def _version_callback(value: bool):
