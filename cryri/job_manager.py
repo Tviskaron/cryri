@@ -6,6 +6,7 @@ from contextlib import redirect_stdout
 from cryri import api
 from cryri.api import ApiError
 from cryri.config import CryConfig
+from cryri.script_builder import create_batch_script_file
 from cryri.utils import create_run_copy, create_job_description, _extract_user_home
 
 
@@ -122,18 +123,24 @@ class JobManager:
         job_description = create_job_description(cfg)
 
         quoted_dir = shlex.quote(cfg.container.work_dir)
+        user_cmd = cfg.container.command
+        if isinstance(user_cmd, list):
+            script_name = create_batch_script_file(
+                work_dir=cfg.container.work_dir, commands=user_cmd,
+                parallel=cfg.container.parallel,
+            )
+            user_cmd = "bash " + shlex.quote(script_name)
 
         if cfg.container.uv.enabled:
             cache_dir = cfg.container.uv.cache_dir or f"{_extract_user_home(cfg.container.work_dir)}/.cache/uv"
             quiet = "" if cfg.container.uv.verbose else " -q"
-            user_cmd = cfg.container.command
             if user_cmd.startswith("uv run "):
                 inner_cmd = f'cd {quoted_dir} && pip install{quiet} uv && export UV_CACHE_DIR="{cache_dir}" && uv sync{quiet} --no-install-project && {user_cmd}'
             else:
                 inner_cmd = f'cd {quoted_dir} && pip install{quiet} uv && export UV_CACHE_DIR="{cache_dir}" && uv sync{quiet} --no-install-project && uv run --no-sync {user_cmd}'
             run_script = f"bash -c {shlex.quote(inner_cmd)}"
         else:
-            run_script = f"bash -c {shlex.quote(f'cd {quoted_dir} && {cfg.container.command}')}"
+            run_script = f"bash -c {shlex.quote(f'cd {quoted_dir} && {user_cmd}')}"
 
         if api.use_legacy_backend():
             client_lib = _require_client_lib()

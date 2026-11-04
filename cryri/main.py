@@ -25,7 +25,6 @@ from cryri.display import (
     interactive_job_select,
     print_success,
     print_error,
-    prompt_text,
     prompt_select,
 )
 from cryri.job_manager import JobManager, JobNotFoundError, ClientLibMissingError

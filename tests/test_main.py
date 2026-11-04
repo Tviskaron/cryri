@@ -45,14 +45,15 @@ def test_container_config_defaults():
     assert config.work_dir is None
     assert config.run_from_copy is False
     assert config.cry_copy_dir is None
+    assert config.parallel == 1
     assert config.uv.enabled is False
-    assert config.uv.cache_dir == "${PWD}/.cache/uv"
+    assert config.uv.cache_dir is None
 
 
 def test_uv_config_defaults():
     uv = UvConfig()
     assert uv.enabled is False
-    assert uv.cache_dir == "${PWD}/.cache/uv"
+    assert uv.cache_dir is None
 
 
 def test_uv_config_custom():
@@ -70,7 +71,7 @@ def test_container_config_with_uv():
         uv=UvConfig(enabled=True),
     )
     assert config.uv.enabled is True
-    assert config.uv.cache_dir == "${PWD}/.cache/uv"
+    assert config.uv.cache_dir is None
 
 
 @mock_path_resolution(cwd="/mock/fake/dir")
@@ -113,6 +114,31 @@ def test_container_config_expand_resolve_fields_validators():
     }
     assert config.work_dir == "/mock/fake_dir"
     assert config.cry_copy_dir == "/mock/fake_user/sub_user/.cryri"
+
+
+def test_container_config_command_list_and_parallel_valid():
+    cfg = ContainerConfig(
+        command=["echo one", "echo two"],
+        parallel=2,
+    )
+    assert isinstance(cfg.command, list)
+    assert cfg.parallel == 2
+
+
+def test_container_config_string_command_parallel_rejected():
+    with pytest.raises(ValueError):
+        ContainerConfig(
+            command="echo one",
+            parallel=2,
+        )
+
+
+def test_container_config_parallel_zero_rejected():
+    with pytest.raises(ValueError):
+        ContainerConfig(
+            command=["echo one"],
+            parallel=0,
+        )
 
 
 def test_version():
