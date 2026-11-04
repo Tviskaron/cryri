@@ -9,7 +9,7 @@ from rich.table import Table
 from rich.text import Text
 
 COLORS = {"queued": "cyan", "running": "bold yellow", "succeeded": "green",
-          "failed": "red", "timed_out": "red", "interrupted": "red", "cancelled": "dim"}
+          "failed": "red", "timed_out": "red", "gpu_idle_timeout": "red", "interrupted": "red", "cancelled": "dim"}
 
 
 def stamp(value):
@@ -54,10 +54,19 @@ def board(store):
     summary.append("Cloud: %s (checked %s ago)   Worker heartbeat: %s\n" % (cloud, cloud_age, heartbeat_text))
     summary.append("Deadline: %s   Remaining: %s\n" % (stamp(state["deadline"]), elapsed(state["deadline"] - now)))
     summary.append("%s queued   %s running   %s succeeded   %s failed/timeout   %s cancelled\n" %
-                   (counts["queued"], counts["running"], counts["succeeded"], counts["failed"] + counts["timed_out"] + counts["interrupted"], counts["cancelled"]))
+                   (counts["queued"], counts["running"], counts["succeeded"], counts["failed"] + counts["timed_out"] + counts["gpu_idle_timeout"] + counts["interrupted"], counts["cancelled"]))
     summary.append("Empty → exit immediately • Paused idle limit: %s • Failed tasks → continue" % elapsed(state["idle_timeout"]), "dim")
     if worker.get("idle_since"):
         summary.append("\nIdle shutdown in: " + elapsed(worker["idle_since"] + state["idle_timeout"] - now), "yellow")
+    gpu = worker.get("gpu")
+    if gpu:
+        summary.append("\nGPU activity: " + gpu["state"], "yellow" if gpu["state"] == "unknown" else "cyan")
+        if gpu.get("limit_seconds") is not None:
+            summary.append("   Inactive: %s / %s" % (elapsed(gpu["idle_seconds"]), elapsed(gpu["limit_seconds"])))
+        if gpu.get("error"):
+            summary.append("   " + gpu["error"], "yellow")
+    elif state.get("gpu_idle_timeout"):
+        summary.append("\nGPU inactivity timeout: " + elapsed(state["gpu_idle_timeout"]), "cyan")
     if submission.get("error"):
         summary.append("\nCloud check error: " + submission["error"], "red")
     table = Table(expand=True, show_lines=False, header_style="bold cyan")

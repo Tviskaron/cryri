@@ -193,5 +193,9 @@ Now you can manage your python dependencies right from the Jupyter server. You d
 Use `cryri-queue` (also `cr queue` or `python -m cryri.queue`) to add, edit,
 reorder, and cancel sequential tasks inside one cloud job. Failed tasks continue
 to the next task; an empty queue exits immediately. Queue jobs have a fixed
-maximum lifetime of seven days and at most two hours of paused idle time.
-Existing `cr submit` workflows are unchanged. See [queue usage and lifecycle](docs/queue.md).
+maximum lifetime of seven days. GPU inactivity and paused idle default to one
+hour, with a two-hour maximum. A GPU-inactive task is terminated and the next
+queued task runs.
+Install the queue feature branch with
+`uv tool install --force git+https://github.com/Tviskaron/cryri.git@feat/live-task-queue`.
+Existing `cr submit` and command batching remain supported. See [queue usage and lifecycle](docs/queue.md).

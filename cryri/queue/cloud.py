@@ -19,6 +19,8 @@ def submit(store, cfg, python="python3"):
         raise ValueError("Queue submission currently requires the direct API backend")
     if cfg.cloud.n_workers != 1 or cfg.cloud.processes_per_worker != 1:
         raise ValueError("A queue requires exactly one worker and one process; tasks may use multiple GPUs inside it")
+    if cfg.container.parallel != 1:
+        raise ValueError("Queue tasks run sequentially; container.parallel must be 1")
     if cfg.container.run_from_copy:
         raise ValueError("Queues require live shared storage: run_from_copy must be false")
     if cfg.container.uv.enabled or cfg.container.setup_command:
@@ -40,6 +42,7 @@ def submit(store, cfg, python="python3"):
             Store.event(state, "submitting")
         runtime = store.root / "runtime.py"
         shutil.copyfile(Path(__file__).with_name("runtime.py"), runtime)
+        shutil.copyfile(Path(__file__).with_name("gpu.py"), store.root / "queue_gpu.py")
         # Persist resource choices only. Do not copy environment credentials into metadata.
         atomic_json(store.root / "resources.json", dict(image=cfg.container.image,
                     instance=cfg.cloud.instance_type, region=cfg.cloud.region, workers=1))

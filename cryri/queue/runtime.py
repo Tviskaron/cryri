@@ -18,9 +18,15 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
+if __package__:
+    from .gpu import GpuIdleMonitor
+else:
+    from queue_gpu import GpuIdleMonitor
+
 MAX_TTL = 7 * 86400
 MAX_IDLE = 2 * 3600
-FINAL = {"succeeded", "failed", "cancelled", "timed_out", "interrupted"}
+DEFAULT_IDLE = 3600
+FINAL = {"succeeded", "failed", "cancelled", "timed_out", "gpu_idle_timeout", "interrupted"}
 
 
 def duration(value, maximum=MAX_TTL):
@@ -90,17 +96,24 @@ class Store:
             raise ValueError("Invalid queue lifetime")
         if not 0 < value["idle_timeout"] <= MAX_IDLE:
             raise ValueError("Invalid idle timeout")
+        gpu_timeout = value.get("gpu_idle_timeout")
+        if gpu_timeout is not None and not 0 < gpu_timeout <= MAX_IDLE:
+            raise ValueError("Invalid GPU idle timeout")
         return value
 
-    def init(self, name, ttl=86400, idle_timeout=MAX_IDLE):
+    def init(self, name, ttl=86400, idle_timeout=DEFAULT_IDLE,
+             gpu_idle_timeout=DEFAULT_IDLE, gpu_ids=None):
         ttl, idle_timeout = duration(ttl), duration(idle_timeout, MAX_IDLE)
+        gpu_idle_timeout = duration(gpu_idle_timeout, MAX_IDLE)
+        if gpu_ids is not None and (not gpu_ids or any(not re.fullmatch(r"[A-Za-z0-9_./:-]+", part) for part in gpu_ids.split(","))):
+            raise ValueError("--gpu-ids requires comma-separated visible GPU indices or UUIDs")
         self.root.mkdir(parents=True, exist_ok=True)
         with locked(self.root / "state.lock"):
             if self.path.exists():
                 raise ValueError("Queue already exists; use a new directory for a new job")
             now = time.time()
             state = dict(schema=1, name=name, created_at=now, deadline=now + ttl,
-                         idle_timeout=idle_timeout, revision=0, status="open", paused=False,
+                         idle_timeout=idle_timeout, gpu_idle_timeout=gpu_idle_timeout, gpu_ids=gpu_ids, revision=0, status="open", paused=False,
                          draining=False, stop_requested=False, tasks=[], events=[],
                          worker={}, submission={})
             atomic_json(self.path, state)
@@ -247,7 +260,7 @@ def finish(store, reason):
                     task_dir.mkdir(parents=True, exist_ok=True)
                     atomic_json(task_dir / "result.json", dict(status="interrupted", exit_code=None,
                                 ended_at=now, reason=reason, error=state["worker"].get("error")))
-        failed = any(t["status"] in ("failed", "timed_out", "interrupted") for t in state["tasks"])
+        failed = any(t["status"] in ("failed", "timed_out", "gpu_idle_timeout", "interrupted") for t in state["tasks"])
         rc = 124 if reason in ("deadline", "idle_timeout") else 130 if reason == "stopped" else 1 if failed or reason == "worker_error" else 0
         state.update(status="finished", reason=reason, ended_at=now, exit_code=rc)
         Store.event(state, "finished:" + reason)
@@ -300,6 +313,7 @@ def worker(root, tick=0.25):
                         else:
                             idle_since = idle_mono = None
                             state["worker"].pop("idle_since", None)
+                            state["worker"].pop("gpu", None)
                             selected = pending[0]
                             selected.update(status="running", started_at=now)
                             Store.event(state, "start", selected["id"])
@@ -316,6 +330,7 @@ def worker(root, tick=0.25):
                     atomic_json(task_dir / "task.json", task)
                     emit(store.root, "start %s | %s" % (task["id"], task["name"]))
                     task_status, rc, error = "failed", None, None
+                    gpu = GpuIdleMonitor(state.get("gpu_idle_timeout"), state.get("gpu_ids"))
                     try:
                         with (task_dir / "console.log").open("ab", buffering=0) as output:
                             env = dict(os.environ, PYTHONUNBUFFERED="1", CRYRI_TASK_DIR=str(task_dir),
@@ -342,6 +357,21 @@ def worker(root, tick=0.25):
                                     task_status = "succeeded" if rc == 0 else "failed"
                                     terminate(process)  # no background children leak into the next task
                                     break
+                                if gpu.refresh():
+                                    with store.transaction() as state:
+                                        state["worker"]["gpu"] = gpu.snapshot
+                                    # A task that completed during the probe keeps its actual result.
+                                    rc = process.poll()
+                                    if rc is not None:
+                                        task_status = "succeeded" if rc == 0 else "failed"
+                                        terminate(process)
+                                        break
+                                    if gpu.expired:
+                                        task_status = "gpu_idle_timeout"
+                                        emit(store.root, "GPU inactivity timeout for task " + task["id"])
+                                        terminate(process)
+                                        rc = process.returncode
+                                        break
                                 time.sleep(tick)
                     except (OSError, ValueError) as exc:
                         error = "%s: %s" % (type(exc).__name__, exc)
@@ -357,7 +387,7 @@ def worker(root, tick=0.25):
                                 raise
                             finally:
                                 process = None
-                    result = dict(status=task_status, exit_code=rc, error=error, ended_at=time.time())
+                    result = dict(status=task_status, exit_code=rc, error=error, ended_at=time.time(), gpu=gpu.snapshot)
                     atomic_json(task_dir / "result.json", result)
                     (task_dir / "exit_code").write_text(str(rc if rc is not None else 127) + "\n")
                     with store.transaction() as state:

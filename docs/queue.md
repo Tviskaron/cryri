@@ -3,8 +3,8 @@
 `cryri.queue` runs several sequential computing tasks inside **one cloud job**.
 Add or edit pending work while the worker is busy. The module is available as
 `cryri-queue`, `cr queue`, and `python -m cryri.queue`; all use the same code.
-Existing `cr submit`, configuration models, setup hooks, and batch behavior are
-unchanged. No daemon, new service, or extra dependency is installed.
+Existing `cr submit`, setup hooks, and batch behavior are preserved, including
+command lists and `container.parallel` from the installed parallel-execution branch. No daemon, new service, or extra dependency is installed.
 
 ## Lifecycle
 
@@ -16,7 +16,7 @@ unchanged. No daemon, new service, or extra dependency is installed.
 - **Empty queue: exit immediately**, even when paused. Admission and closure
   share a lock: an addition either joins the live queue or is rejected as closed.
 - Pause stops dispatch after the current task finishes. Idle waiting is bounded
-  by `--idle-timeout` (default and maximum **2h**). Resume does not reset a
+  by `--idle-timeout` (default **1h**, maximum **2h**). Resume does not reset a
   continuous idle interval unless a task actually starts. There is no empty
   keepalive mode or infinite sleep loop.
 - `--ttl` defaults to **1d**, with a hard configuration maximum of **7d**.
@@ -39,6 +39,53 @@ These are worker and submission-host controls, **not a provider-side guarantee**
 during simultaneous host/worker outages or unavailable cloud cancellation APIs.
 Cancellation and cleanup can lag the deadline by API latency and the short TERM
 grace. Do not advertise stronger enforcement until the backend supports it.
+
+## Install the queue feature branch
+
+The queue is currently on `feat/live-task-queue`; `main` does not contain it.
+Install the whole Cryri package, not a separate package named cryri-queue:
+
+```bash
+uv tool install --force 'git+https://github.com/Tviskaron/cryri.git@feat/live-task-queue'
+cr queue --help
+cryri-queue --help
+cryri --help
+```
+
+For a reproducible deployment, replace the branch name with its verified commit
+hash and record that hash. Inspect `uv tool list --show-paths` first and preserve
+the existing UV_TOOL_DIR/UV_TOOL_BIN_DIR so old aliases continue to resolve. A
+plain `uv tool install cryri` or default-branch Git install does not select this
+feature. The package supplies `cr`, `cryri`, and `cryri-queue` together.
+
+## GPU inactivity
+
+New queues default to `--gpu-idle-timeout 1h` (maximum **2h**). While a task is
+running, the worker queries NVIDIA GPU and memory-controller utilization about
+once per second with a bounded query timeout. If every monitored device reports
+zero compute and memory activity for the full interval, it terminates that task's
+process group, saves `gpu_idle_timeout`, and dispatches the next queued task.
+The timer starts afresh for each task; an empty queue still exits immediately.
+Any positive utilization on any monitored device resets the interval. Allocated
+VRAM alone does not count as activity. CPU-only preparation counts toward the
+GPU inactivity limit when valid readings confirm idle GPUs.
+
+The default scope is all GPUs visible to `nvidia-smi` in the worker container.
+Use `init --gpu-ids 0,1` or worker-visible UUIDs to explicitly scope it when a
+container can see other allocations. Respect scheduler visibility; never copy
+physical IDs from the submission notebook. GPU UUIDs and sampled percentages
+are saved with each task's result and shown in the board's GPU activity status.
+
+Missing drivers, no devices, query timeouts, unsupported/N/A readings (including
+unsupported MIG utilization), device-set changes and gaps in observations are
+**unknown**, not idle. They reset the consecutive inactivity interval, so CPU-only
+workers and telemetry outages do not receive a false GPU idle kill. Task timeout
+and job TTL still apply. This is sampled utilization, not proof of application
+progress; brief activity between samples may be missed. See NVIDIA's
+[nvidia-smi telemetry definitions](https://docs.nvidia.com/deploy/nvidia-smi/).
+
+Queues created before this feature retain their original behavior; they are not
+silently migrated while running. Create a fresh queue to use the new default.
 
 ## Quick start (on the submission host)
 
@@ -72,7 +119,7 @@ cloud:
 
 The worker requires Python 3.8+ and POSIX process groups. Use `submit --python`
 to select its interpreter. Its runner is copied into the queue directory, is
-stdlib-only, and does not require Cryri or gateway credentials in the image.
+stdlib-only (`runtime.py` plus `queue_gpu.py`), and does not require Cryri or gateway credentials in the image.
 The submission host requires the normal Cryri gateway environment. Queue paths
 must exist at the **same absolute path** in the host and container. Storage must
 support cross-host `flock` and atomic rename; validate that on a new filesystem.
@@ -140,7 +187,7 @@ Durable evidence:
 | --- | --- |
 | `queue.json` | Atomic state, task order/history, timestamps, cloud observations |
 | `job_name`, `resources.json` | Exact job identity and resource choices |
-| `runtime.py` | Frozen worker implementation for this run |
+| `runtime.py`, `queue_gpu.py` | Frozen worker and GPU monitor for this run |
 | `console.log`, `guard.log` | Worker lifecycle and bounded cloud guard output |
 | `tasks/ID/task.json` | Command/cwd/timeout snapshot at task start |
 | `tasks/ID/console.log`, `result.json`, `exit_code` | Per-task logs and result |
@@ -148,7 +195,7 @@ Durable evidence:
 
 Tasks receive `CRYRI_TASK_DIR`, `CRYRI_QUEUE_DIR`, and `CRYRI_TASK_ID` for artifact
 paths. Requested task cancellations are visible and do not count as failures;
-failed/timed-out tasks make the final aggregate exit nonzero despite continuation.
+failed/timed-out/GPU-idle tasks make the final aggregate exit nonzero despite continuation.
 Check each requested result, the worker exit, and cloud terminal status separately.
 A missing job or stale heartbeat is unresolved, never proof of completion.
 

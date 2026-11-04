@@ -36,10 +36,12 @@ def errors(fn):
 @errors
 def init(directory: Path, name: str = typer.Option("Task queue", "--name"),
          ttl: str = typer.Option("1d", "--ttl", help="Fixed lifetime from initialization, maximum 7d."),
-         idle_timeout: str = typer.Option("2h", "--idle-timeout", help="Paused idle timeout, maximum 2h. Empty queues exit immediately.")):
+         idle_timeout: str = typer.Option("1h", "--idle-timeout", help="Paused idle timeout, maximum 2h. Empty queues exit immediately."),
+         gpu_idle_timeout: str = typer.Option("1h", "--gpu-idle-timeout", help="All GPUs inactive: stop the task and continue. Maximum 2h."),
+         gpu_ids: Optional[str] = typer.Option(None, "--gpu-ids", help="Comma-separated worker-visible GPU indices/UUIDs; default all visible devices.")):
     """Create a new queue on shared storage; this does not submit a job."""
     store = Store(directory)
-    store.init(name, duration(ttl), duration(idle_timeout, 7200))
+    store.init(name, duration(ttl), duration(idle_timeout, 7200), duration(gpu_idle_timeout, 7200), gpu_ids)
     console.print(board(store))
 
 
