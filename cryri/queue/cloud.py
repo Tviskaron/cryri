@@ -2,14 +2,12 @@
 import json
 import os
 import shlex
-import shutil
 import subprocess
 import sys
 import time
-from pathlib import Path
 
 from cryri import api
-from .runtime import Store, atomic_json, locked, finish
+from .runtime import Store, atomic_json, locked, finish, snapshot_runtime
 
 TERMINAL = {"Completed", "Failed", "Error", "Killed", "Cancelled", "Canceled"}
 
@@ -41,8 +39,7 @@ def submit(store, cfg, python="python3"):
             state["submission"] = dict(attempted_at=time.time(), region=cfg.cloud.region, status="submitting")
             Store.event(state, "submitting")
         runtime = store.root / "runtime.py"
-        shutil.copyfile(Path(__file__).with_name("runtime.py"), runtime)
-        shutil.copyfile(Path(__file__).with_name("gpu.py"), store.root / "queue_gpu.py")
+        snapshot_runtime(store.root)
         # Persist resource choices only. Do not copy environment credentials into metadata.
         atomic_json(store.root / "resources.json", dict(image=cfg.container.image,
                     instance=cfg.cloud.instance_type, region=cfg.cloud.region, workers=1))

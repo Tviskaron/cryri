@@ -9,13 +9,14 @@ import json
 import math
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from pathlib import Path
 
 if __package__:
@@ -27,6 +28,10 @@ MAX_TTL = 7 * 86400
 MAX_IDLE = 2 * 3600
 DEFAULT_IDLE = 3600
 FINAL = {"succeeded", "failed", "cancelled", "timed_out", "gpu_idle_timeout", "interrupted"}
+
+
+CHECKPOINT_EXIT = 75
+FINAL.update({"checkpointed", "transferred"})
 
 
 def duration(value, maximum=MAX_TTL):
@@ -139,6 +144,8 @@ class Store:
     def editable(state):
         if state["status"] == "finished" or state["stop_requested"] or time.time() >= state["deadline"]:
             raise ValueError("Queue is closed or expired; create a new queue/job")
+        if state.get("handoff") or state.get("handoff_in", {}).get("status") == "waiting":
+            raise ValueError("Queue handoff in progress; only stop is allowed")
 
     @staticmethod
     def task(state, task_id):
@@ -147,7 +154,7 @@ class Store:
             raise ValueError("Unknown task: %s" % task_id)
         return found
 
-    def add(self, name, argv, cwd=None, timeout=86400, revision=None):
+    def add(self, name, argv, cwd=None, timeout=86400, revision=None, resumable=False):
         if not argv or any(not isinstance(a, str) or "\0" in a for a in argv):
             raise ValueError("Task requires a nonempty argument vector without NUL bytes")
         timeout = duration(timeout)
@@ -159,7 +166,7 @@ class Store:
             if state["draining"]:
                 raise ValueError("Queue is draining; no new tasks are accepted")
             task = dict(id=uuid.uuid4().hex[:10], name=name, argv=argv, cwd=cwd,
-                        timeout=timeout, status="queued", created_at=time.time())
+                        timeout=timeout, status="queued", created_at=time.time(), resumable=bool(resumable))
             state["tasks"].append(task)
             self.event(state, "add", task["id"])
         return task["id"]
@@ -218,6 +225,133 @@ class Store:
             self.event(state, action, task_id)
 
 
+def snapshot_runtime(root):
+    """Copy the dependency-free worker before submission, never into a live job."""
+    for source, target in (("runtime.py", "runtime.py"), ("gpu.py", "queue_gpu.py")):
+        shutil.copyfile(Path(__file__).with_name(source), root / target)
+
+
+def schedule_takeover(destination, source, python="python3", wait=600):
+    """Append B's final preparation task; A is untouched until that task runs."""
+    source = Store(source)
+    wait = duration(wait, MAX_IDLE)
+    if source.root == destination.root:
+        raise ValueError("Source and destination queues must differ")
+    source.read()
+    if not python or any(c.isspace() for c in python):
+        raise ValueError("--python must name one executable available inside B")
+    with destination.transaction() as state:
+        Store.editable(state)
+        if state["worker"] or state["submission"] or state["draining"]:
+            raise ValueError("Schedule takeover in a fresh, unsubmitted queue")
+        if any(t.get("takeover_source") for t in state["tasks"]):
+            raise ValueError("A queue can take over only one source")
+        snapshot_runtime(destination.root)
+        task = dict(id=uuid.uuid4().hex[:10], name="Take over " + source.root.name,
+                    argv=[python, "-u", str(destination.root / "runtime.py"),
+                          str(destination.root), "--take-over", str(source.root), "--wait", str(wait)],
+                    cwd=str(destination.root), timeout=wait + 10, status="queued",
+                    created_at=time.time(), takeover_source=str(source.root))
+        state["tasks"].append(task)
+        Store.event(state, "add", task["id"])
+    return task["id"]
+
+
+@contextmanager
+def handoff_states(source, destination):
+    # Stable lock order also serializes stop/edit against the transfer commit.
+    with ExitStack() as stack:
+        for store in sorted((source, destination), key=lambda s: str(s.root)):
+            stack.enter_context(locked(store.root / "state.lock"))
+        yield source._read_unlocked(), destination._read_unlocked()
+
+
+def take_over(source, destination, wait=600, tick=0.25):
+    """Run inside B after preparation. A must acknowledge process-group cleanup.
+
+    A is permanently frozen before B receives anything. B's import is one atomic
+    write, keyed by its takeover task ID. A retains the original tasks as history.
+    An interrupted handshake never releases A or replays uncertain work.
+    """
+    source, destination = Store(source), Store(destination)
+    wait = duration(wait, MAX_IDLE)
+    task_id = os.environ.get("CRYRI_TASK_ID")
+    if (source.root == destination.root or not task_id or
+            os.environ.get("CRYRI_QUEUE_DIR") != str(destination.root)):
+        raise ValueError("Takeover must run as a task inside the destination queue")
+    until = time.monotonic() + wait
+    while True:
+        with handoff_states(source, destination) as (a, b):
+            if (b["status"] == "finished" or b["stop_requested"] or time.time() >= b["deadline"]):
+                raise RuntimeError("Destination stopped or expired; no work transferred")
+            active = Store.task(b, task_id)
+            if (active["status"] != "running" or active.get("cancel_requested") or
+                    active.get("takeover_source") != str(source.root)):
+                raise ValueError("Destination takeover task is not active")
+            if any(t["status"] != "succeeded" for t in b["tasks"] if t["id"] != task_id) and not b.get("handoff_in"):
+                raise ValueError("All B preparation tasks must succeed; takeover must be its last task")
+            expected = dict(to=str(destination.root), task=task_id)
+            handoff = a.get("handoff")
+            if not handoff:
+                Store.editable(a)
+                if a["worker"].get("handoff_protocol") != 1 or b["worker"].get("handoff_protocol") != 1:
+                    raise ValueError("Both workers must support handoff; existing workers cannot be upgraded live")
+                if any(t.get("takeover_source") and t["status"] in {"queued", "running"} for t in a["tasks"]):
+                    raise ValueError("Source must finish its own takeover before another replacement starts")
+                running = next((t for t in a["tasks"] if t["status"] == "running"), None)
+                a["handoff"] = dict(expected, active_task=running["id"] if running else None, requested_at=time.time())
+                a["draining"] = True  # Also bypass failure-recovery grace after A has stopped.
+                Store.event(a, "handoff_requested")
+                atomic_json(source.path, a)  # Freeze A first, even if the next write fails.
+                handoff = a["handoff"]
+            if any(handoff.get(k) != v for k, v in expected.items()):
+                raise ValueError("Source is already assigned to another replacement")
+            if a["stop_requested"]:
+                raise RuntimeError("Source was stopped; no work transferred")
+            incoming = b.get("handoff_in")
+            if incoming and (incoming["from"] != str(source.root) or incoming["task"] != task_id):
+                raise ValueError("Destination already has another transfer")
+            if not incoming:
+                b["handoff_in"] = dict(status="waiting", task=task_id, **{"from": str(source.root)})
+                Store.event(b, "handoff_waiting")
+                atomic_json(destination.path, b)
+            if a["status"] == "finished" and a.get("reason"):
+                if a.get("reason") != "handoff":
+                    raise RuntimeError("Source ended without a clean handoff; inspect its results")
+                current = Store.task(a, handoff["active_task"]) if handoff["active_task"] else None
+                if current and current["status"] not in {"succeeded", "checkpointed"}:
+                    raise RuntimeError("Source task did not complete or checkpoint cleanly")
+                if b["handoff_in"]["status"] != "complete":
+                    tasks = ([current] if current and current["status"] == "checkpointed" else [])
+                    tasks += [t for t in a["tasks"] if t["status"] == "queued"]
+                    for original in tasks:
+                        copied = {k: copy.deepcopy(original[k]) for k in ("name", "argv", "cwd", "timeout")}
+                        if original["status"] == "checkpointed":
+                            copied["timeout"] -= original["ended_at"] - original["started_at"]
+                            if copied["timeout"] <= 0:
+                                raise RuntimeError("Checkpointed task has no execution time left")
+                        copied.update(id=uuid.uuid4().hex[:10], status="queued", created_at=time.time(),
+                                      resumable=original.get("resumable", False),
+                                      origin=dict(queue=str(source.root), task=original["id"]))
+                        b["tasks"].append(copied)
+                    b["handoff_in"].update(status="complete", completed_at=time.time())
+                    Store.event(b, "handoff_received")
+                    atomic_json(destination.path, b)  # All imported tasks or none; never a partial queue.
+                for task in a["tasks"]:
+                    if task["status"] in {"queued", "checkpointed"}:
+                        task["transferred_to"] = str(destination.root)
+                        if task["status"] == "queued":
+                            task.update(status="transferred", ended_at=time.time())
+                a["handoff"]["completed_at"] = b["handoff_in"]["completed_at"]
+                Store.event(a, "handoff_sent")
+                atomic_json(source.path, a)
+                emit(destination.root, "received remaining work from " + str(source.root))
+                return 0
+        if time.monotonic() >= until:
+            raise RuntimeError("Handoff timed out; A stays frozen and B must not run its work")
+        time.sleep(tick)
+
+
 def emit(root, message):
     line = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()) + " " + message
     with (root / "console.log").open("a") as log:
@@ -250,6 +384,8 @@ def finish(store, reason):
     with store.transaction() as state:
         now = time.time()
         for task in state["tasks"]:
+            if reason == "handoff" and task["status"] == "queued":
+                continue  # Preserved for B, whose import must wait for this acknowledgement.
             if task["status"] in ("queued", "running"):
                 was_running = task["status"] == "running"
                 task.update(status="interrupted" if was_running else "cancelled",
@@ -281,7 +417,7 @@ def worker(root, tick=0.25):
             with store.transaction() as state:
                 if state["worker"].get("started_at") or state["status"] == "finished":
                     raise ValueError("Worker already started; uncertain work is never replayed automatically")
-                state["worker"] = dict(started_at=time.time(), heartbeat=time.time(), pid=os.getpid())
+                state["worker"] = dict(started_at=time.time(), heartbeat=time.time(), pid=os.getpid(), handoff_protocol=1)
                 Store.event(state, "worker_started")
             emit(store.root, "queue worker started")
             idle_since = idle_mono = None
@@ -295,6 +431,8 @@ def worker(root, tick=0.25):
                         if now - state["worker"]["heartbeat"] >= 1:
                             state["worker"]["heartbeat"] = now
                         pending = [t for t in state["tasks"] if t["status"] == "queued"]
+                        if state.get("handoff"):
+                            pending = []  # Freeze dispatch before requesting an active checkpoint.
                         if now >= state["deadline"] or time.monotonic() >= deadline_mono:
                             reason = "deadline"
                         elif stop_signal or state["stop_requested"]:
@@ -302,7 +440,7 @@ def worker(root, tick=0.25):
                         elif not pending:
                             # Closure and admission are serialized by the same lock.
                             state["status"] = "finished"
-                            reason = "empty"
+                            reason = "handoff" if state.get("handoff") else "empty"
                         elif state["paused"]:
                             idle_since = idle_since if idle_since is not None else now
                             idle_mono = idle_mono if idle_mono is not None else time.monotonic()
@@ -334,7 +472,8 @@ def worker(root, tick=0.25):
                     try:
                         with (task_dir / "console.log").open("ab", buffering=0) as output:
                             env = dict(os.environ, PYTHONUNBUFFERED="1", CRYRI_TASK_DIR=str(task_dir),
-                                       CRYRI_QUEUE_DIR=str(store.root), CRYRI_TASK_ID=task["id"])
+                                       CRYRI_QUEUE_DIR=str(store.root), CRYRI_TASK_ID=task["id"],
+                                       CRYRI_STOP_FILE=str(task_dir / "STOP"))
                             process = subprocess.Popen(task["argv"], cwd=task["cwd"], env=env,
                                                        stdout=output, stderr=subprocess.STDOUT,
                                                        start_new_session=True)
@@ -347,6 +486,8 @@ def worker(root, tick=0.25):
                                     current = Store.task(state, task["id"])
                                     cancelled = current.get("cancel_requested") or state["stop_requested"] or stop_signal
                                     expired = now >= state["deadline"] or time.monotonic() >= min(until, deadline_mono)
+                                    if state.get("handoff") and task.get("resumable") and not cancelled and not expired:
+                                        (task_dir / "STOP").touch(exist_ok=True)
                                 if cancelled or expired:
                                     task_status = "cancelled" if cancelled else "timed_out"
                                     terminate(process)
@@ -387,6 +528,8 @@ def worker(root, tick=0.25):
                                 raise
                             finally:
                                 process = None
+                    if task_status == "failed" and rc == CHECKPOINT_EXIT and task.get("resumable") and store.read().get("handoff"):
+                        task_status = "checkpointed"
                     result = dict(status=task_status, exit_code=rc, error=error, ended_at=time.time(), gpu=gpu.snapshot)
                     atomic_json(task_dir / "result.json", result)
                     (task_dir / "exit_code").write_text(str(rc if rc is not None else 127) + "\n")
@@ -407,5 +550,7 @@ def worker(root, tick=0.25):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root")
+    parser.add_argument("--take-over")
+    parser.add_argument("--wait", default="600")
     args = parser.parse_args()
-    raise SystemExit(worker(args.root))
+    raise SystemExit(take_over(args.take_over, args.root, args.wait) if args.take_over else worker(args.root))

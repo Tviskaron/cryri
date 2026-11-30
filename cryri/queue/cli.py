@@ -12,7 +12,7 @@ from rich.live import Live
 from rich.prompt import Confirm
 from rich.terminal_theme import MONOKAI
 
-from .runtime import Store, duration, worker
+from .runtime import Store, duration, worker, schedule_takeover
 from .display import board, tail
 
 app = typer.Typer(no_args_is_help=True, help="Editable task queues inside one bounded cloud job.")
@@ -51,10 +51,20 @@ def add(ctx: typer.Context, directory: Path,
         name: str = typer.Option(..., "--name"),
         cwd: Optional[Path] = typer.Option(None, "--cwd"),
         timeout: str = typer.Option("1d", "--timeout"),
-        revision: Optional[int] = typer.Option(None, "--if-revision")):
+        revision: Optional[int] = typer.Option(None, "--if-revision"),
+        resumable: bool = typer.Option(False, "--resumable", help="Command resumes its checkpoint; on CRYRI_STOP_FILE, save and exit 75.")):
     """Append a task: add DIR --name NAME [options] -- COMMAND [ARG ...]."""
-    task_id = Store(directory).add(name, list(ctx.args), cwd, duration(timeout), revision)
+    task_id = Store(directory).add(name, list(ctx.args), cwd, duration(timeout), revision, resumable)
     console.print(task_id, markup=False)
+
+
+@app.command()
+@errors
+def takeover(directory: Path, source: Path,
+             wait: str = typer.Option("10m", "--wait", help="Maximum wait for A to stop, at most 2h."),
+             python: str = typer.Option("python3", "--python", help="Python executable inside B's image.")):
+    """Append B's final setup task: takeover B A. Does not stop A now."""
+    console.print(schedule_takeover(Store(directory), source, python, duration(wait, 7200)), markup=False)
 
 
 @app.command(context_settings={"allow_extra_args": True, "ignore_unknown_options": True})

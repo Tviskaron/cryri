@@ -156,6 +156,79 @@ cryri-queue stop /shared/experiment/queue-001
 - Pass arguments after `--`. For pipelines and redirections, use a saved script:
   `-- bash /shared/project/task.sh`. Arguments are not evaluated as shell code.
 
+## Move unfinished work to a replacement job
+
+Job B can start on a separate allocation while A still runs. Both jobs must use
+this version of the worker and see the same persistent paths. B prepares first,
+then requests a handoff. No background service or automatic job submission is
+needed.
+
+```bash
+# When constructing A, opt in only commands that can safely resume themselves.
+cryri-queue add /shared/A --name train --resumable -- python3 /shared/train.py
+
+# Construct B with its own resource config and fixed lifetime.
+cryri-queue init /shared/B --ttl 7d
+cryri-queue add /shared/B --name prepare -- bash /shared/prepare.sh
+cryri-queue takeover /shared/B /shared/A --wait 10m
+cryri-queue submit /shared/B resources-b.yaml -y
+```
+
+`takeover B A` **appends B's final preparation task**. It does not stop A when
+called on the submission host. B needs only Python; `--python` selects the
+interpreter inside its image. Keep this task last, and make preparation exit
+nonzero if dependencies, GPU setup, or shared checkpoints are unavailable.
+
+Once B reaches that task:
+
+1. All earlier B tasks must have succeeded. A's task list is frozen; A cannot
+   dispatch its next experiment. Only `stop` is accepted during the handoff.
+2. For a task marked `--resumable`, A touches its `CRYRI_STOP_FILE`. The task
+   must finish a safe update, save a complete checkpoint, close its workers,
+   and exit **75**. A normal exit **0** means the task is complete. A task without
+   `--resumable` is allowed to finish; it is not interrupted for handoff.
+3. After the active process group has exited, A ends with reason `handoff`.
+   B imports the checkpointed task first, then all pending tasks in their exact
+   order. Completed tasks are not copied. Each imported task has a new attempt
+   ID and an `origin` pointing to A's task; A retains all logs and results.
+4. B runs the same command and working directory. The command must load its
+   checkpoint from shared storage. Its remaining task-time budget is preserved;
+   B's own deadline, task timeout, and GPU inactivity limit still apply.
+
+The training-side contract is deliberately small:
+
+```python
+stop_file = Path(os.environ["CRYRI_STOP_FILE"])
+state = load_checkpoint_if_present(shared_checkpoint)
+while not finished(state):
+    state = train_one_update(state)
+    if stop_file.exists():
+        save_checkpoint_atomically(state, shared_checkpoint)  # Include optimizer/RNG state.
+        close_training_workers()
+        raise SystemExit(75)
+save_checkpoint_atomically(state, shared_checkpoint)
+```
+
+For distributed training, all ranks must agree to stop at the same safe boundary.
+Exit 75 is the application's promise that its checkpoint is ready; Cryri does
+not validate model or optimizer files. An unexpected exit 75 without a handoff
+is a failure. Each attempt gets a fresh stop-file path, so an old request cannot
+stop the resumed task.
+
+If B's preparation fails, A is untouched. If A fails, either job is stopped,
+or the wait expires, B does not start A's work. After a request, A stays frozen
+even if B disappears; inspect both queues before manual recovery. The transfer
+is bound to one destination and imports all tasks in one atomic state update,
+so retrying an interrupted commit cannot duplicate the queue. Original task
+records remain in A if transfer is incomplete. There is no automatic rollback
+or crash replay.
+
+Each job keeps its original maximum seven-day lifetime, including provider queue
+waiting. Handoff waiting is bounded by `--wait` (default 10m, maximum 2h) and the
+existing stricter timeouts. This command neither submits the next replacement
+nor upgrades an existing running worker. A completed handoff releases A through
+the normal cloud guard; it does not require both allocations to share GPUs.
+
 ## Observe and recover
 
 The live Rich board shows cloud status and observation age, worker heartbeat,

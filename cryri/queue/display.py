@@ -9,7 +9,8 @@ from rich.table import Table
 from rich.text import Text
 
 COLORS = {"queued": "cyan", "running": "bold yellow", "succeeded": "green",
-          "failed": "red", "timed_out": "red", "gpu_idle_timeout": "red", "interrupted": "red", "cancelled": "dim"}
+          "failed": "red", "timed_out": "red", "gpu_idle_timeout": "red", "interrupted": "red", "cancelled": "dim",
+          "checkpointed": "cyan", "transferred": "cyan"}
 
 
 def stamp(value):
@@ -41,6 +42,8 @@ def board(store):
     cloud = submission.get("cloud_status", "not submitted")
     cloud_age = elapsed(now - submission["checked_at"]) if submission.get("checked_at") else "never"
     mode = state.get("reason") if state["status"] == "finished" else "PAUSED" if state["paused"] else "DRAINING" if state["draining"] else "OPEN"
+    if state["status"] != "finished" and (state.get("handoff") or state.get("handoff_in", {}).get("status") == "waiting"):
+        mode = "HANDOFF"
     if state["status"] != "finished" and now >= state["deadline"]:
         mode = "EXPIRED / verify cloud shutdown"
     heartbeat = worker.get("heartbeat")
@@ -56,6 +59,10 @@ def board(store):
     summary.append("%s queued   %s running   %s succeeded   %s failed/timeout   %s cancelled\n" %
                    (counts["queued"], counts["running"], counts["succeeded"], counts["failed"] + counts["timed_out"] + counts["gpu_idle_timeout"] + counts["interrupted"], counts["cancelled"]))
     summary.append("Empty → exit immediately • Paused idle limit: %s • Failed tasks → continue" % elapsed(state["idle_timeout"]), "dim")
+    if state.get("handoff"):
+        summary.append("\nHanding off to: " + state["handoff"]["to"], "cyan")
+    if state.get("handoff_in"):
+        summary.append("\nTakeover %s: %s" % (state["handoff_in"]["status"], state["handoff_in"]["from"]), "cyan")
     if worker.get("idle_since"):
         summary.append("\nIdle shutdown in: " + elapsed(worker["idle_since"] + state["idle_timeout"] - now), "yellow")
     gpu = worker.get("gpu")
